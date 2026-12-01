@@ -2038,14 +2038,14 @@ async function resolveMetadataJsonConflict(conflict: ConflictFile): Promise<stri
             ),
         };
 
-        resolvedMetadata.meta.requiredBinary = {
-            ...resolvedMetadata.meta.requiredBinary,
-            codexBinary: MetadataManager.getRequiredBinaryVersion(
-                base.meta?.requiredBinary?.codexBinary,
-                ours.meta?.requiredBinary?.codexBinary,
-                theirs.meta?.requiredBinary?.codexBinary,
-            ),
-        };
+        const binaryFloor = MetadataManager.getRequiredBinaryVersion(
+            base.meta?.requiredBinary?.codexBinary,
+            ours.meta?.requiredBinary?.codexBinary,
+            theirs.meta?.requiredBinary?.codexBinary,
+        );
+        if (binaryFloor) {
+            resolvedMetadata.meta.requiredBinary = { ...resolvedMetadata.meta.requiredBinary, codexBinary: binaryFloor };
+        }
 
         // 1. Resolve initiateRemoteUpdatingFor (Complex Merge Logic)
         // Helper to extract and normalize updating list

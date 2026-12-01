@@ -414,11 +414,14 @@ export class MetadataManager {
                 }
 
                 const floor = this.getRequiredBinaryVersion(metadata.meta.requiredBinary?.codexBinary);
-                // Insert immediately after requiredExtensions, preserving the order of other fields.
-                const entries = Object.entries(metadata.meta).filter(([key]) => key !== "requiredBinary");
-                entries.splice(entries.findIndex(([key]) => key === "requiredExtensions") + 1, 0,
-                    ["requiredBinary", { ...metadata.meta.requiredBinary, codexBinary: floor }]);
-                metadata.meta = Object.fromEntries(entries) as NonNullable<ProjectMetadata["meta"]>;
+                if (floor) {
+                    // Insert immediately after requiredExtensions, preserving the order of other fields.
+                    const entries = Object.entries(metadata.meta).filter(([key]) => key !== "requiredBinary");
+                    entries.splice(entries.findIndex(([key]) => key === "requiredExtensions") + 1, 0,
+                        ["requiredBinary", { ...metadata.meta.requiredBinary, codexBinary: floor }]);
+                    metadata.meta = Object.fromEntries(entries) as NonNullable<ProjectMetadata["meta"]>;
+                }
+
                 // Resolve effective pins INSIDE the queued callback — after the
                 // per-workspace write queue slot is acquired. Querying before the
                 // queue would snapshot Conductor state too early; a Frontier sync
@@ -558,31 +561,33 @@ export class MetadataManager {
      * Falls back to `vscode.version` when `product.json` can't be read (e.g.
      * in the web host or during tests).
      */
-    static getRequiredBinaryVersion(...previous: (string | undefined)[]): string {
-        const installed = this.getCodexAppVersion();
-        let floor = "1.108.13184";
-        if (installed && /^\d+\.\d+\.\d+$/.test(installed) && compareVersions(installed, floor) > 0) { floor = installed; }
+    static getRequiredBinaryVersion(...previous: (string | undefined)[]): string | undefined {
+        let floor = this.readCodexProductVersion();
         for (const existing of previous) {
-            if (existing && compareVersions(existing, floor) > 0) { floor = existing; }
+            if (existing && (!floor || compareVersions(existing, floor) > 0)) { floor = existing; }
         }
         return floor;
     }
 
-    private static getCodexAppVersion(): string | undefined {
+    private static readCodexProductVersion(): string | undefined {
         try {
             const appRoot = vscode.env.appRoot;
             if (appRoot) {
                 const productJsonPath = path.join(appRoot, "product.json");
                 const raw = fs.readFileSync(productJsonPath, "utf8");
-                const product = JSON.parse(raw) as { version?: unknown; };
-                if (typeof product.version === "string" && product.version.length > 0) {
+                const product = JSON.parse(raw) as { nameShort?: string; version?: unknown; };
+                if (product.nameShort === "Codex" && typeof product.version === "string" && /^\d+\.\d+\.\d+$/.test(product.version)) {
                     return product.version;
                 }
             }
         } catch {
-            // fall through to vscode.version
+            // No verified Codex binary version available.
         }
-        return vscode.version || undefined;
+        return undefined;
+    }
+
+    private static getCodexAppVersion(): string | undefined {
+        return this.readCodexProductVersion() ?? (vscode.version || undefined);
     }
 
     /**
