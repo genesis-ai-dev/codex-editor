@@ -163,6 +163,7 @@ export interface FrontierAPI {
         conflicts?: Array<ConflictFile>;
         offline?: boolean;
         blocked?: boolean;
+        skippedDueToLock?: boolean;
         allChangedFilePaths?: string[];
         remoteChangedFilePaths?: string[];
         mergeSnapshot?: MergeSnapshot;

@@ -6,7 +6,7 @@ import { GlobalProvider } from '../../globalProvider';
 import sinon from 'sinon';
 import { createMockExtensionContext, createTempCodexFile, deleteIfExists, createMockWebviewPanel, sleep } from '../testUtils';
 import { codexSubtitleContent } from './mocks/codexSubtitleContent';
-import { SyncResult } from '../../projectManager/utils/merge';
+import { incompleteSyncStage, SyncResult } from '../../projectManager/utils/merge';
 
 suite('SyncManager Webview Refresh Tests', () => {
     let syncManager: SyncManager;
@@ -38,6 +38,14 @@ suite('SyncManager Webview Refresh Tests', () => {
     teardown(async () => {
         if (tempUri) await deleteIfExists(tempUri);
         sinon.restore();
+    });
+
+    test("only confirmed success reaches post-sync work, even with changed files", () => {
+        const result: SyncResult = { success: false, totalChanges: 1, changedFiles: ["metadata.json"], conflictFiles: [], newFiles: [], deletedFiles: [] };
+        assert.strictEqual(incompleteSyncStage(result), "Sync blocked");
+        assert.strictEqual(incompleteSyncStage({ ...result, offline: true }), "Sync skipped (offline)");
+        assert.strictEqual(incompleteSyncStage({ ...result, skippedDueToLock: true }), "Sync skipped (another sync in progress)");
+        assert.strictEqual(incompleteSyncStage({ ...result, success: true }), undefined);
     });
 
     test('webview refresh after successful sync with changed codex files', async function () {
