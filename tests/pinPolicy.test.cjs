@@ -118,7 +118,7 @@ const managerSource = ts.createSourceFile(
     true,
 );
 const managerClass = managerSource.statements.find((s) => ts.isClassDeclaration(s));
-const queueMethods = ["withMetadataWrite", "registerPendingWrite", "assertMetadataSaved"]
+const queueMethods = ["withMetadataWrite", "registerPendingWrite", "assertMetadataSaved", "safeUpdateMetadataInternal", "readMetadataFromDisk", "saveIfUnchanged", "applyPinEdit"]
     .map((name) =>
         managerClass.members
             .find((m) => m.name?.getText(managerSource) === name)
@@ -126,6 +126,11 @@ const queueMethods = ["withMetadataWrite", "registerPendingWrite", "assertMetada
     )
     .join("\n");
 const queueContext = {
+    TextDecoder, TextEncoder, console,
+    isDeepStrictEqual: (a, b) => JSON.stringify(a) === JSON.stringify(b),
+    clearMetadataPins: () => {},
+    validatePinDecisions: loader()(path.join(base, "sharedUtils/pinDecisions.ts")).validatePinDecisions,
+    replaceMetadataPinsInText: loader()(path.join(base, "sharedUtils/metadataPinTextEdit.ts")).replaceMetadataPinsInText,
     vscode: {
         Uri: { joinPath: () => ({ toString: () => "/project/metadata.json" }) },
         workspace: { textDocuments: [] },
@@ -297,4 +302,31 @@ test("project update retains independent newest decisions and formats removals",
     assert.ok(updated.includes('"keep": 1e2'));
     assert.ok(updated.includes('"editor": {\n                "timestamp": 20\n            }'));
     assert.equal(applyRemoteUpdatePins(updated, remote, false), updated);
+});
+
+test("Editor preserves the binary floor and timestamp-only unpin in both queued write orders", async () => {
+    const q = queueContext.QueueHarness;
+    const folder = { fsPath: "/project" };
+    const unpin = { editor: { timestamp: 72 } };
+    for (const pinFirst of [true, false]) {
+        let disk = JSON.stringify({ meta: { pinnedExtensions: pins } });
+        queueContext.vscode.workspace.fs = {
+            readFile: async () => Buffer.from(disk),
+            writeFile: async (_, bytes) => { disk = Buffer.from(bytes).toString(); },
+        };
+        const floor = () => q.withMetadataWrite(folder, async () => {
+            const result = await q.safeUpdateMetadataInternal(folder, metadata => {
+                metadata.meta.requiredBinary = { codexBinary: "1.108.16453" };
+                return metadata;
+            });
+            assert.equal(result.success, true, result.error);
+        });
+        const remove = () => q.withMetadataWrite(folder, () => q.applyPinEdit(folder, pins, unpin));
+        await Promise.all((pinFirst ? [remove, floor] : [floor, remove]).map(operation => operation()));
+        assert.deepEqual(JSON.parse(disk).meta, { pinnedExtensions: unpin, requiredBinary: { codexBinary: "1.108.16453" } });
+        const beforeExternalEdit = disk;
+        disk += " ";
+        await assert.rejects(q.saveIfUnchanged(folder, beforeExternalEdit, "{}"), /changed during/);
+        assert.equal(disk, beforeExternalEdit + " ");
+    }
 });

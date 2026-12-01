@@ -5044,7 +5044,7 @@ export class StartupFlowProvider implements vscode.CustomTextEditorProvider {
                 MetadataManager.assertMetadataSaved(cloningProjectUri);
                 const merged = Buffer.from(await vscode.workspace.fs.readFile(clonedMetadataUri)).toString("utf8");
                 const updated = applyRemoteUpdatePins(merged, Buffer.from(clonedMetadataBytes).toString("utf8"), EXTENSION_PIN_POLICY.ignoreProjectPins);
-                if (updated !== merged) { await vscode.workspace.fs.writeFile(clonedMetadataUri, Buffer.from(updated)); }
+                if (updated !== merged) { await MetadataManager.saveIfUnchanged(cloningProjectUri, merged, updated); }
             });
 
             // Copy binary files from snapshot into the freshly-cloned project (no content merge).

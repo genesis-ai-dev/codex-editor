@@ -1,6 +1,8 @@
 import { prepareProjectPinPolicy, refreshPinPolicy } from "./projectPinPolicy";
 import { EXTENSION_PIN_POLICY } from "../../sharedUtils/extensionPinFeatureFlag";
-import { clearMetadataPinsInText } from "../../sharedUtils/metadataPinTextEdit";
+import { isDeepStrictEqual } from "util";
+import { validatePinDecisions, type PinDecisions } from "../../sharedUtils/pinDecisions";
+import { clearMetadataPinsInText, replaceMetadataPinsInText } from "../../sharedUtils/metadataPinTextEdit";
 import { clearMetadataPins } from "../../sharedUtils/extensionPinPolicy";
 import * as vscode from "vscode";
 import * as fs from "fs";
@@ -175,6 +177,29 @@ export class MetadataManager {
         return promise;
     }
 
+    static async applyPinEdit(folder: vscode.Uri, expected: PinDecisions, pins: PinDecisions): Promise<void> {
+        const uri = vscode.Uri.joinPath(folder, "metadata.json");
+        const source = new TextDecoder("utf-8", { ignoreBOM: true }).decode(await vscode.workspace.fs.readFile(uri));
+        const actual = JSON.parse(source.replace(/^\uFEFF/, "")).meta?.pinnedExtensions ?? {};
+        if (!isDeepStrictEqual(actual, expected)) { throw new Error("Project pins changed; retry the pin operation."); }
+        const updated = replaceMetadataPinsInText(source, validatePinDecisions(pins));
+        await this.saveIfUnchanged(folder, source, updated);
+    }
+
+    /** Call inside the project write queue. A legacy binary or Git may have changed the file during an async edit. */
+    static async saveIfUnchanged(folder: vscode.Uri, expected: string | undefined, updated: string): Promise<void> {
+        const uri = vscode.Uri.joinPath(folder, "metadata.json");
+        let current: string | undefined;
+        try {
+            current = new TextDecoder("utf-8", { ignoreBOM: true }).decode(await vscode.workspace.fs.readFile(uri));
+        } catch (error) {
+            if ((error as { code?: string }).code !== "FileNotFound") { throw error; }
+        }
+        if (current !== expected) { throw new Error("metadata.json changed during the update. Retry using the latest file."); }
+        this.assertMetadataSaved(folder);
+        await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(updated));
+    }
+
     static assertMetadataSaved(workspaceUri: vscode.Uri): void {
         const uri = vscode.Uri.joinPath(workspaceUri, "metadata.json");
         if (vscode.workspace.textDocuments.some(doc => doc.uri.toString() === uri.toString() && doc.isDirty)) {
@@ -190,8 +215,6 @@ export class MetadataManager {
         updateFunction: (metadata: T) => T | Promise<T>,
         options: MetadataUpdateOptions = {}
     ): Promise<{ success: boolean; metadata?: T; error?: string; }> {
-        const metadataPath = vscode.Uri.joinPath(workspaceUri, "metadata.json");
-
         try {
             // Step 1: Read current metadata (using direct disk read since we hold the queue slot)
             const readResult = await this.readMetadataFromDisk<T>(workspaceUri);
@@ -235,8 +258,7 @@ export class MetadataManager {
             }
 
             // Step 4: Direct write - simple, like every other file
-            const encoded = new TextEncoder().encode(jsonContent);
-            await vscode.workspace.fs.writeFile(metadataPath, encoded);
+            await this.saveIfUnchanged(workspaceUri, readResult.source, jsonContent);
 
             return { success: true, metadata: updatedMetadata };
 
@@ -383,7 +405,7 @@ export class MetadataManager {
             const original = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
             const updated = clearMetadataPinsInText(original);
             if (updated === original) { return false; }
-            await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(updated));
+            await this.saveIfUnchanged(workspaceUri, original, updated);
             return true;
         });
     }

@@ -3,6 +3,7 @@ import { EXTENSION_PIN_POLICY } from "../../sharedUtils/extensionPinFeatureFlag"
 
 export interface PinPolicyStatus {
     protocolVersion: number;
+    editorWritesMetadata?: boolean;
     mode: "ignore" | "enforce";
     phase: "resolving" | "preparing" | "switching" | "ready" | "blocked";
     generation: number;
