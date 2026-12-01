@@ -24,6 +24,7 @@ interface ProjectMetadata {
             codexEditor?: string;
             frontierAuthentication?: string;
         };
+        requiredBinary?: { codexBinary?: string };
         pinnedExtensions?: Record<string, PinEntry>;
         [key: string]: unknown;
     };
@@ -412,6 +413,12 @@ export class MetadataManager {
                     metadata.meta.requiredExtensions = {};
                 }
 
+                const floor = this.getRequiredBinaryVersion(metadata.meta.requiredBinary?.codexBinary);
+                // Insert immediately after requiredExtensions, preserving the order of other fields.
+                const entries = Object.entries(metadata.meta).filter(([key]) => key !== "requiredBinary");
+                entries.splice(entries.findIndex(([key]) => key === "requiredExtensions") + 1, 0,
+                    ["requiredBinary", { ...metadata.meta.requiredBinary, codexBinary: floor }]);
+                metadata.meta = Object.fromEntries(entries) as NonNullable<ProjectMetadata["meta"]>;
                 // Resolve effective pins INSIDE the queued callback — after the
                 // per-workspace write queue slot is acquired. Querying before the
                 // queue would snapshot Conductor state too early; a Frontier sync
@@ -425,9 +432,9 @@ export class MetadataManager {
                 // AND no codex-editor pin is active (the Conductor owns the floor while active).
                 if (versions.codexEditor !== undefined) {
                     if (!pinnedExtensions["project-accelerate.codex-editor-extension"]) {
-                        const existingVersion = metadata.meta.requiredExtensions.codexEditor;
+                        const existingVersion = metadata.meta.requiredExtensions!.codexEditor;
                         if (!existingVersion || compareVersions(versions.codexEditor, existingVersion) >= 0) {
-                            metadata.meta.requiredExtensions.codexEditor = versions.codexEditor;
+                            metadata.meta.requiredExtensions!.codexEditor = versions.codexEditor;
                         }
                     }
                 }
@@ -436,9 +443,9 @@ export class MetadataManager {
                 // AND no frontier-authentication pin is active.
                 if (versions.frontierAuthentication !== undefined) {
                     if (!pinnedExtensions["frontier-rnd.frontier-authentication"]) {
-                        const existingVersion = metadata.meta.requiredExtensions.frontierAuthentication;
+                        const existingVersion = metadata.meta.requiredExtensions!.frontierAuthentication;
                         if (!existingVersion || compareVersions(versions.frontierAuthentication, existingVersion) >= 0) {
-                            metadata.meta.requiredExtensions.frontierAuthentication = versions.frontierAuthentication;
+                            metadata.meta.requiredExtensions!.frontierAuthentication = versions.frontierAuthentication;
                         }
                     }
                 }
@@ -533,7 +540,7 @@ export class MetadataManager {
             }
 
             // Only write if there are updates
-            if (Object.keys(versionsToUpdate).length > 0) {
+            if (Object.keys(versionsToUpdate).length > 0 || this.getRequiredBinaryVersion(result.metadata?.meta?.requiredBinary?.codexBinary) !== result.metadata?.meta?.requiredBinary?.codexBinary) {
                 console.log("[MetadataManager] Updating extension versions:", versionsToUpdate);
                 await this.updateExtensionVersions(workspaceUri, versionsToUpdate);
             }
@@ -551,6 +558,16 @@ export class MetadataManager {
      * Falls back to `vscode.version` when `product.json` can't be read (e.g.
      * in the web host or during tests).
      */
+    static getRequiredBinaryVersion(...previous: (string | undefined)[]): string {
+        const installed = this.getCodexAppVersion();
+        let floor = "1.108.13184";
+        if (installed && /^\d+\.\d+\.\d+$/.test(installed) && compareVersions(installed, floor) > 0) { floor = installed; }
+        for (const existing of previous) {
+            if (existing && compareVersions(existing, floor) > 0) { floor = existing; }
+        }
+        return floor;
+    }
+
     private static getCodexAppVersion(): string | undefined {
         try {
             const appRoot = vscode.env.appRoot;

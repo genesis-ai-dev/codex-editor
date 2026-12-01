@@ -1467,6 +1467,7 @@ type ProjectMetadata = {
             codexEditor?: string;
             frontierAuthentication?: string;
         };
+        requiredBinary?: { codexBinary: string };
         /** Pin specific extension versions for this project */
         pinnedExtensions?: Record<string, {
             timestamp?: number;

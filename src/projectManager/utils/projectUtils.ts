@@ -422,7 +422,8 @@ export async function initializeProjectMetadataAndGit(details: ProjectDetails) {
             ...newProject,
             meta: {
                 ...newProject.meta,
-                requiredExtensions
+                requiredExtensions,
+                requiredBinary: { codexBinary: MetadataManager.getRequiredBinaryVersion() }
             }
         };
 
