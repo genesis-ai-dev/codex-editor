@@ -1,3 +1,9 @@
+import { prepareProjectPinPolicy, refreshPinPolicy } from "./projectPinPolicy";
+import { EXTENSION_PIN_POLICY } from "../../sharedUtils/extensionPinFeatureFlag";
+import { isDeepStrictEqual } from "util";
+import { validatePinDecisions, type PinDecisions } from "../../sharedUtils/pinDecisions";
+import { clearMetadataPinsInText, replaceMetadataPinsInText } from "../../sharedUtils/metadataPinTextEdit";
+import { clearMetadataPins } from "../../sharedUtils/extensionPinPolicy";
 import * as vscode from "vscode";
 import * as fs from "fs";
 import * as path from "path";
@@ -20,7 +26,8 @@ interface ProjectMetadata {
             codexEditor?: string;
             frontierAuthentication?: string;
         };
-        pinnedExtensions?: Record<string, { version: string; url: string; }>;
+        requiredBinary?: { codexBinary?: string };
+        pinnedExtensions?: Record<string, PinEntry>;
         [key: string]: unknown;
     };
     edits?: any[];
@@ -53,7 +60,7 @@ interface MetadataUpdateOptions {
     author?: string;
 }
 
-type PinEntry = { version: string; url?: string; };
+type PinEntry = { timestamp?: number; version?: string; url?: string; };
 type PinMap = Record<string, PinEntry>;
 
 export class MetadataManager {
@@ -82,12 +89,13 @@ export class MetadataManager {
         const writes = this.pendingWrites.get(workspacePath)!;
         writes.add(writePromise);
 
-        writePromise.finally(() => {
+        const cleanup = () => {
             writes.delete(writePromise);
             if (writes.size === 0) {
                 this.pendingWrites.delete(workspacePath);
             }
-        });
+        };
+        void writePromise.then(cleanup, cleanup);
     }
 
     /**
@@ -151,25 +159,52 @@ export class MetadataManager {
         updateFunction: (metadata: T) => T | Promise<T>,
         options: MetadataUpdateOptions = {}
     ): Promise<{ success: boolean; metadata?: T; error?: string; }> {
+        return this.withMetadataWrite(workspaceUri,
+            () => this.safeUpdateMetadataInternal<T>(workspaceUri, updateFunction, options));
+    }
+
+    /** Shared by metadata updates, targeted pin cleanup and merge writes. */
+    static withMetadataWrite<T>(workspaceUri: vscode.Uri, operation: () => Promise<T>): Promise<T> {
         const key = workspaceUri.fsPath;
         const previousWrite = this.writeQueue.get(key) ?? Promise.resolve();
+        const promise = previousWrite.catch(() => {}).then(operation);
+        this.writeQueue.set(key, promise);
+        this.registerPendingWrite(key, promise);
+        const cleanup = () => {
+            if (this.writeQueue.get(key) === promise) { this.writeQueue.delete(key); }
+        };
+        void promise.then(cleanup, cleanup);
+        return promise;
+    }
 
-        const updatePromise = previousWrite
-            .catch(() => {
-                // Don't let a failed previous write block the queue
-            })
-            .then(() => this.safeUpdateMetadataInternal<T>(workspaceUri, updateFunction, options));
+    static async applyPinEdit(folder: vscode.Uri, expected: PinDecisions, pins: PinDecisions): Promise<void> {
+        const uri = vscode.Uri.joinPath(folder, "metadata.json");
+        const source = new TextDecoder("utf-8", { ignoreBOM: true }).decode(await vscode.workspace.fs.readFile(uri));
+        const actual = JSON.parse(source.replace(/^\uFEFF/, "")).meta?.pinnedExtensions ?? {};
+        if (!isDeepStrictEqual(actual, expected)) { throw new Error("Project pins changed; retry the pin operation."); }
+        const updated = replaceMetadataPinsInText(source, validatePinDecisions(pins));
+        await this.saveIfUnchanged(folder, source, updated);
+    }
 
-        this.writeQueue.set(key, updatePromise);
-        this.registerPendingWrite(key, updatePromise);
+    /** Call inside the project write queue. A legacy binary or Git may have changed the file during an async edit. */
+    static async saveIfUnchanged(folder: vscode.Uri, expected: string | undefined, updated: string): Promise<void> {
+        const uri = vscode.Uri.joinPath(folder, "metadata.json");
+        let current: string | undefined;
+        try {
+            current = new TextDecoder("utf-8", { ignoreBOM: true }).decode(await vscode.workspace.fs.readFile(uri));
+        } catch (error) {
+            if ((error as { code?: string }).code !== "FileNotFound") { throw error; }
+        }
+        if (current !== expected) { throw new Error("metadata.json changed during the update. Retry using the latest file."); }
+        this.assertMetadataSaved(folder);
+        await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(updated));
+    }
 
-        updatePromise.finally(() => {
-            if (this.writeQueue.get(key) === updatePromise) {
-                this.writeQueue.delete(key);
-            }
-        });
-
-        return updatePromise;
+    static assertMetadataSaved(workspaceUri: vscode.Uri): void {
+        const uri = vscode.Uri.joinPath(workspaceUri, "metadata.json");
+        if (vscode.workspace.textDocuments.some(doc => doc.uri.toString() === uri.toString() && doc.isDirty)) {
+            throw new Error("Save metadata.json before opening or syncing this project.");
+        }
     }
 
     /**
@@ -180,8 +215,6 @@ export class MetadataManager {
         updateFunction: (metadata: T) => T | Promise<T>,
         options: MetadataUpdateOptions = {}
     ): Promise<{ success: boolean; metadata?: T; error?: string; }> {
-        const metadataPath = vscode.Uri.joinPath(workspaceUri, "metadata.json");
-
         try {
             // Step 1: Read current metadata (using direct disk read since we hold the queue slot)
             const readResult = await this.readMetadataFromDisk<T>(workspaceUri);
@@ -191,6 +224,7 @@ export class MetadataManager {
 
             // Step 2: Apply updates
             const originalMetadata = readResult.metadata!;
+            const originalContent = JSON.stringify(originalMetadata);
             if (options.author && originalMetadata && typeof originalMetadata === 'object') {
                 const metadataObj = originalMetadata as any;
                 if (!metadataObj.edits) {
@@ -198,11 +232,17 @@ export class MetadataManager {
                 }
             }
             const updatedMetadata = await updateFunction(originalMetadata);
+            const onlyPinsChange = JSON.stringify(updatedMetadata) === originalContent;
+
+            // Enforce the temporary no-pins policy on every metadata write.
+            clearMetadataPins(updatedMetadata);
 
             // Step 3: Validate JSON before writing
-            const jsonContent = JSON.stringify(updatedMetadata, null, 4);
+            const jsonContent = onlyPinsChange && readResult.source !== undefined
+                ? clearMetadataPinsInText(readResult.source)
+                : JSON.stringify(updatedMetadata, null, 4);
             try {
-                JSON.parse(jsonContent);
+                JSON.parse(jsonContent.charCodeAt(0) === 0xFEFF ? jsonContent.slice(1) : jsonContent);
             } catch (parseError) {
                 return {
                     success: false,
@@ -213,13 +253,12 @@ export class MetadataManager {
             // Avoid rewriting metadata.json when an update function detects
             // no semantic change. This is important for status snapshots,
             // which are checked on every project open.
-            if (JSON.stringify(originalMetadata) === jsonContent) {
+            if (originalContent === JSON.stringify(updatedMetadata)) {
                 return { success: true, metadata: updatedMetadata };
             }
 
             // Step 4: Direct write - simple, like every other file
-            const encoded = new TextEncoder().encode(jsonContent);
-            await vscode.workspace.fs.writeFile(metadataPath, encoded);
+            await this.saveIfUnchanged(workspaceUri, readResult.source, jsonContent);
 
             return { success: true, metadata: updatedMetadata };
 
@@ -257,7 +296,7 @@ export class MetadataManager {
      */
     private static async readMetadataFromDisk<T = ProjectMetadata>(
         workspaceUri: vscode.Uri
-    ): Promise<{ success: boolean; metadata?: T; error?: string; }> {
+    ): Promise<{ success: boolean; metadata?: T; error?: string; source?: string; }> {
         const metadataPath = vscode.Uri.joinPath(workspaceUri, "metadata.json");
 
         try {
@@ -281,7 +320,7 @@ export class MetadataManager {
                 };
             }
 
-            return { success: true, metadata };
+            return { success: true, metadata, source: new TextDecoder("utf-8", { ignoreBOM: true }).decode(content) };
 
         } catch (error) {
             if ((error as any).code === 'FileNotFound') {
@@ -314,7 +353,11 @@ export class MetadataManager {
             await this.waitForPendingWrites(undefined, 10000);
         }
 
-        await vscode.commands.executeCommand("vscode.openFolder", targetUri, newWindow);
+        await refreshPinPolicy();
+        await this.clearExtensionPins(targetUri);
+        await prepareProjectPinPolicy(targetUri);
+        await vscode.commands.executeCommand("vscode.openFolder", targetUri,
+            newWindow);
     }
 
     /**
@@ -332,17 +375,39 @@ export class MetadataManager {
     private static async getEffectivePinnedExtensions(
         fallbackPins?: PinMap
     ): Promise<PinMap> {
+        if (EXTENSION_PIN_POLICY.ignoreProjectPins) { return {}; }
         try {
             const pins = await vscode.commands.executeCommand<PinMap | undefined>(
                 "codex.conductor.getEffectivePinnedExtensions"
             );
             if (pins) {
-                return pins;
+                return Object.fromEntries(Object.entries(pins).filter(([, pin]) => !!pin.version));
             }
         } catch {
             // Conductor command not registered (older Codex shell or non-Codex host) — fall back.
         }
-        return fallbackPins ?? {};
+        return Object.fromEntries(Object.entries(fallbackPins ?? {}).filter(([, pin]) => !!pin.version));
+    }
+
+    /** Clear pins before opening a folder. Missing metadata means a non-project folder. */
+    static async clearExtensionPins(workspaceUri: vscode.Uri): Promise<boolean> {
+        if (!EXTENSION_PIN_POLICY.ignoreProjectPins) { return false; }
+        return this.withMetadataWrite(workspaceUri, async () => {
+            const uri = vscode.Uri.joinPath(workspaceUri, "metadata.json");
+            this.assertMetadataSaved(workspaceUri);
+            let bytes: Uint8Array;
+            try {
+                bytes = await vscode.workspace.fs.readFile(uri);
+            } catch (error) {
+                if ((error as { code?: string }).code === "FileNotFound") { return false; }
+                throw error;
+            }
+            const original = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
+            const updated = clearMetadataPinsInText(original);
+            if (updated === original) { return false; }
+            await this.saveIfUnchanged(workspaceUri, original, updated);
+            return true;
+        });
     }
 
     /**
@@ -370,6 +435,15 @@ export class MetadataManager {
                     metadata.meta.requiredExtensions = {};
                 }
 
+                const floor = this.getRequiredBinaryVersion(metadata.meta.requiredBinary?.codexBinary);
+                if (floor) {
+                    // Insert immediately after requiredExtensions, preserving the order of other fields.
+                    const entries = Object.entries(metadata.meta).filter(([key]) => key !== "requiredBinary");
+                    entries.splice(entries.findIndex(([key]) => key === "requiredExtensions") + 1, 0,
+                        ["requiredBinary", { ...metadata.meta.requiredBinary, codexBinary: floor }]);
+                    metadata.meta = Object.fromEntries(entries) as NonNullable<ProjectMetadata["meta"]>;
+                }
+
                 // Resolve effective pins INSIDE the queued callback — after the
                 // per-workspace write queue slot is acquired. Querying before the
                 // queue would snapshot Conductor state too early; a Frontier sync
@@ -383,9 +457,9 @@ export class MetadataManager {
                 // AND no codex-editor pin is active (the Conductor owns the floor while active).
                 if (versions.codexEditor !== undefined) {
                     if (!pinnedExtensions["project-accelerate.codex-editor-extension"]) {
-                        const existingVersion = metadata.meta.requiredExtensions.codexEditor;
+                        const existingVersion = metadata.meta.requiredExtensions!.codexEditor;
                         if (!existingVersion || compareVersions(versions.codexEditor, existingVersion) >= 0) {
-                            metadata.meta.requiredExtensions.codexEditor = versions.codexEditor;
+                            metadata.meta.requiredExtensions!.codexEditor = versions.codexEditor;
                         }
                     }
                 }
@@ -394,9 +468,9 @@ export class MetadataManager {
                 // AND no frontier-authentication pin is active.
                 if (versions.frontierAuthentication !== undefined) {
                     if (!pinnedExtensions["frontier-rnd.frontier-authentication"]) {
-                        const existingVersion = metadata.meta.requiredExtensions.frontierAuthentication;
+                        const existingVersion = metadata.meta.requiredExtensions!.frontierAuthentication;
                         if (!existingVersion || compareVersions(versions.frontierAuthentication, existingVersion) >= 0) {
-                            metadata.meta.requiredExtensions.frontierAuthentication = versions.frontierAuthentication;
+                            metadata.meta.requiredExtensions!.frontierAuthentication = versions.frontierAuthentication;
                         }
                     }
                 }
@@ -491,7 +565,7 @@ export class MetadataManager {
             }
 
             // Only write if there are updates
-            if (Object.keys(versionsToUpdate).length > 0) {
+            if (Object.keys(versionsToUpdate).length > 0 || this.getRequiredBinaryVersion(result.metadata?.meta?.requiredBinary?.codexBinary) !== result.metadata?.meta?.requiredBinary?.codexBinary) {
                 console.log("[MetadataManager] Updating extension versions:", versionsToUpdate);
                 await this.updateExtensionVersions(workspaceUri, versionsToUpdate);
             }
@@ -509,21 +583,33 @@ export class MetadataManager {
      * Falls back to `vscode.version` when `product.json` can't be read (e.g.
      * in the web host or during tests).
      */
-    private static getCodexAppVersion(): string | undefined {
+    static getRequiredBinaryVersion(...previous: (string | undefined)[]): string | undefined {
+        let floor = this.readCodexProductVersion();
+        for (const existing of previous) {
+            if (existing && (!floor || compareVersions(existing, floor) > 0)) { floor = existing; }
+        }
+        return floor;
+    }
+
+    private static readCodexProductVersion(): string | undefined {
         try {
             const appRoot = vscode.env.appRoot;
             if (appRoot) {
                 const productJsonPath = path.join(appRoot, "product.json");
                 const raw = fs.readFileSync(productJsonPath, "utf8");
-                const product = JSON.parse(raw) as { version?: unknown; };
-                if (typeof product.version === "string" && product.version.length > 0) {
+                const product = JSON.parse(raw) as { nameShort?: string; version?: unknown; };
+                if (product.nameShort === "Codex" && typeof product.version === "string" && /^\d+\.\d+\.\d+$/.test(product.version)) {
                     return product.version;
                 }
             }
         } catch {
-            // fall through to vscode.version
+            // No verified Codex binary version available.
         }
-        return vscode.version || undefined;
+        return undefined;
+    }
+
+    private static getCodexAppVersion(): string | undefined {
+        return this.readCodexProductVersion() ?? (vscode.version || undefined);
     }
 
     /**

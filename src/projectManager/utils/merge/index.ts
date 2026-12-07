@@ -48,7 +48,15 @@ export interface SyncResult {
     deletedFiles: string[];
     totalChanges: number;
     offline?: boolean;
+    skippedDueToLock?: boolean;
     uploadedLfsFiles?: string[]; // List of LFS files that were uploaded during sync
+}
+
+export function incompleteSyncStage(result: SyncResult): string | undefined {
+    if (result.offline) { return "Sync skipped (offline)"; }
+    if (result.skippedDueToLock) { return "Sync skipped (another sync in progress)"; }
+    if (!result.success) { return "Sync blocked"; }
+    return undefined;
 }
 
 export async function stageAndCommitAllAndSync(
@@ -187,12 +195,9 @@ export async function stageAndCommitAllAndSync(
         if (!conflictsResponse) {
             throw new Error("syncChanges returned an empty response — sync may not have completed");
         }
-        if (conflictsResponse.blocked) {
-            debug("Sync was blocked by Frontier (e.g., extension version requirements)");
-            return syncResult;
-        }
-        if (conflictsResponse.offline) {
-            syncResult.offline = true;
+        if (conflictsResponse.blocked || conflictsResponse.offline || conflictsResponse.skippedDueToLock) {
+            syncResult.offline = conflictsResponse.offline;
+            syncResult.skippedDueToLock = conflictsResponse.skippedDueToLock;
             syncResult.uploadedLfsFiles = conflictsResponse.uploadedLfsFiles;
             return syncResult;
         }

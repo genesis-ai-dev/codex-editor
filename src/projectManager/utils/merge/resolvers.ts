@@ -1,3 +1,7 @@
+import { applyRemoteUpdatePins } from "../../../../sharedUtils/projectUpdatePins";
+import { EXTENSION_PIN_POLICY } from "../../../../sharedUtils/extensionPinFeatureFlag";
+import { MetadataManager } from "../../../utils/metadataManager";
+import { clearMetadataPinsInText, replaceMetadataPinsInText } from "../../../../sharedUtils/metadataPinTextEdit";
 import { CodexCellDocument } from './../../../providers/codexCellEditorProvider/codexDocument';
 import * as vscode from "vscode";
 import * as path from "path";
@@ -553,6 +557,27 @@ export async function resolveConflictFile(
     workspaceDir: string,
     options?: ResolveConflictOptions
 ): Promise<string | undefined> {
+    if (path.resolve(workspaceDir, conflict.filepath) !== path.resolve(workspaceDir, "metadata.json")) {
+        return resolveConflictFileInternal(conflict, workspaceDir, options);
+    }
+    try {
+        return await MetadataManager.withMetadataWrite(vscode.Uri.file(workspaceDir), async () => {
+            MetadataManager.assertMetadataSaved(vscode.Uri.file(workspaceDir));
+            // Refresh ours and compute the merge only after earlier writes finish.
+            return resolveConflictFileInternal(conflict, workspaceDir, options);
+        });
+    } catch (error) {
+        console.error("Failed to write merged metadata:", error);
+        vscode.window.showErrorMessage("Save metadata.json and retry the merge.");
+        return undefined;
+    }
+}
+
+async function resolveConflictFileInternal(
+    conflict: ConflictFile,
+    workspaceDir: string,
+    options?: ResolveConflictOptions
+): Promise<string | undefined> {
     try {
         // Guard against path-traversal: resolved path must stay inside the workspace
         const resolvedTarget = path.resolve(workspaceDir, conflict.filepath);
@@ -560,12 +585,23 @@ export async function resolveConflictFile(
             throw new Error(`Path traversal rejected: "${conflict.filepath}" escapes workspace`);
         }
 
+        const isMetadata = resolvedTarget === path.resolve(workspaceDir, "metadata.json");
+        let original: string | undefined;
+        if (isMetadata) {
+            try {
+                original = Buffer.from(await vscode.workspace.fs.readFile(vscode.Uri.file(resolvedTarget))).toString("utf8");
+            } catch (error) {
+                if ((error as { code?: string }).code !== "FileNotFound") { throw error; }
+            }
+        }
         const strategy = determineStrategy(conflict.filepath);
         debugLog("Strategy:", strategy);
         let resolvedContent: string;
 
         const refreshOursFromDisk = options?.refreshOursFromDisk !== false;
-        if (refreshOursFromDisk) {
+        if (refreshOursFromDisk && original !== undefined) {
+            conflict.ours = original;
+        } else if (refreshOursFromDisk) {
             // Ensure we have fresh content by re-reading the file
             const normalizedFilepath = conflict.filepath.replace(/\\/g, "/").replace(/^\/+/, "");
             const filePath = vscode.Uri.joinPath(
@@ -634,7 +670,14 @@ export async function resolveConflictFile(
 
         const targetPath = vscode.Uri.file(resolvedTarget);
         debugLog("Writing resolved content to:", targetPath.fsPath);
-        await vscode.workspace.fs.writeFile(targetPath, Buffer.from(resolvedContent));
+        if (resolvedTarget === path.resolve(workspaceDir, "metadata.json")) {
+            // Pin decisions use their own per-extension clocks, not the generic object merge.
+            const pinSource = applyRemoteUpdatePins(conflict.ours, conflict.theirs, EXTENSION_PIN_POLICY.ignoreProjectPins);
+            resolvedContent = replaceMetadataPinsInText(resolvedContent, JSON.parse(pinSource.replace(/^\uFEFF/, "")).meta.pinnedExtensions);
+            await MetadataManager.saveIfUnchanged(vscode.Uri.file(workspaceDir), original, resolvedContent);
+        } else {
+            await vscode.workspace.fs.writeFile(targetPath, Buffer.from(resolvedContent));
+        }
         debugLog("Successfully wrote content for:", conflict.filepath);
 
         return conflict.filepath;
@@ -2008,6 +2051,15 @@ async function resolveMetadataJsonConflict(conflict: ConflictFile): Promise<stri
             ),
         };
 
+        const binaryFloor = MetadataManager.getRequiredBinaryVersion(
+            base.meta?.requiredBinary?.codexBinary,
+            ours.meta?.requiredBinary?.codexBinary,
+            theirs.meta?.requiredBinary?.codexBinary,
+        );
+        if (binaryFloor) {
+            resolvedMetadata.meta.requiredBinary = { ...resolvedMetadata.meta.requiredBinary, codexBinary: binaryFloor };
+        }
+
         // 1. Resolve initiateRemoteUpdatingFor (Complex Merge Logic)
         // Helper to extract and normalize updating list
         const getList = (obj: any): RemoteUpdatingEntry[] => {
@@ -2845,7 +2897,27 @@ export async function resolveConflictFiles(
                                 });
                                 return;
                             }
-                            await vscode.workspace.fs.writeFile(filePath, Buffer.from(content));
+                            if (normalizedFilepath === "metadata.json") {
+                                await MetadataManager.withMetadataWrite(vscode.Uri.file(workspaceDir), async () => {
+                                    MetadataManager.assertMetadataSaved(vscode.Uri.file(workspaceDir));
+                                    let latest: string | undefined;
+                                    try {
+                                        latest = Buffer.from(await vscode.workspace.fs.readFile(filePath)).toString("utf8");
+                                    } catch (error) {
+                                        if ((error as { code?: string }).code !== "FileNotFound") { throw error; }
+                                    }
+                                    if (latest !== undefined && latest !== content) {
+                                        // A queued editor update may have created/changed this file
+                                        // since the conflict list was prepared. Merge that fresh copy.
+                                        const resolved = await resolveConflictFileInternal(conflict, workspaceDir);
+                                        if (!resolved) { throw new Error("Could not merge newly created metadata"); }
+                                    } else {
+                                        await MetadataManager.saveIfUnchanged(vscode.Uri.file(workspaceDir), latest, clearMetadataPinsInText(content));
+                                    }
+                                });
+                            } else {
+                                await vscode.workspace.fs.writeFile(filePath, Buffer.from(content));
+                            }
                             resolvedFiles.push({
                                 filepath: conflict.filepath,
                                 resolution: "created",

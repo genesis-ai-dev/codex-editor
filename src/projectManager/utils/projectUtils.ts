@@ -418,11 +418,13 @@ export async function initializeProjectMetadataAndGit(details: ProjectDetails) {
             requiredExtensions.frontierAuthentication = frontierAuthVersion;
         }
 
+        const binaryFloor = MetadataManager.getRequiredBinaryVersion();
         const projectWithVersions = {
             ...newProject,
             meta: {
                 ...newProject.meta,
-                requiredExtensions
+                requiredExtensions,
+                ...(binaryFloor && { requiredBinary: { codexBinary: binaryFloor } })
             }
         };
 

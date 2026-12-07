@@ -1,5 +1,6 @@
+import { EXTENSION_PIN_POLICY } from "../../sharedUtils/extensionPinFeatureFlag";
 import * as vscode from "vscode";
-import { stageAndCommitAllAndSync, SyncResult } from "./utils/merge";
+import { incompleteSyncStage, stageAndCommitAllAndSync, SyncResult } from "./utils/merge";
 import { getAuthApi } from "../extension";
 import { createIndexWithContext } from "../activationHelpers/contextAware/contentIndexes/indexes";
 import { getNotebookMetadataManager } from "../utils/notebookMetadataManager";
@@ -876,6 +877,12 @@ export class SyncManager {
         }, delayMs);
     }
 
+    private reportSkippedBeforeSync(stage: string): void {
+        if (this.isSyncInProgress) { return; }
+        this.currentSyncStage = stage;
+        this.notifySyncStatusListeners();
+    }
+
     // Execute the sync operation immediately
     public async executeSync(
         commitMessage: string = "Manual sync",
@@ -891,7 +898,7 @@ export class SyncManager {
         }
 
         // Block auto-sync when admin pin intent is active — admin is sanity-testing a pinned version
-        if (!isManualSync) {
+        if (!isManualSync && !EXTENSION_PIN_POLICY.ignoreProjectPins) {
             try {
                 const hasAdminPinIntent = await vscode.commands.executeCommand<boolean>('codex.conductor.hasAdminPinIntent');
                 if (hasAdminPinIntent) {
@@ -934,6 +941,7 @@ export class SyncManager {
         // Fast-fail if offline to avoid unnecessary local work
         if (!(await isOnline())) {
             debug("Device is offline, skipping sync");
+            this.reportSkippedBeforeSync("Sync skipped (offline)");
             if (showInfoOnConnectionIssues) {
                 this.showConnectionIssueMessage(
                     "Sync skipped: No internet connection. Will retry when back online."
@@ -946,7 +954,7 @@ export class SyncManager {
         if (projectPath && !bypassUpdatingCheck) {
             const isUpdatingRequired = await this.checkUpdating(projectPath);
             if (isUpdatingRequired) {
-                debug("Sync blocked due to updating requirement");
+                this.reportSkippedBeforeSync("Sync blocked (project update required)");
                 return;
             }
         }
@@ -955,7 +963,7 @@ export class SyncManager {
         if (projectPath && !bypassUpdatingCheck) {
             const isSwapRequired = await this.checkProjectSwap(projectPath, isManualSync);
             if (isSwapRequired) {
-                debug("Sync blocked due to project swap requirement");
+                this.reportSkippedBeforeSync("Sync blocked (project swap required)");
                 return;
             }
         }
@@ -1206,16 +1214,11 @@ export class SyncManager {
             this.currentSyncStage = "Starting sync...";
             this.notifySyncStatusListeners();
             const syncResult = await stageAndCommitAllAndSync(commitMessage, false); // Don't show user messages during background sync
-            if (syncResult.offline) {
-                this.currentSyncStage = "Sync skipped (offline)";
+            const incomplete = incompleteSyncStage(syncResult);
+            if (incomplete) {
+                this.currentSyncStage = incomplete;
                 this.notifySyncStatusListeners();
-                updateSplashScreenSync(100, "Sync skipped (offline)");
-                return;
-            }
-            if (!syncResult.success && syncResult.totalChanges === 0) {
-                this.currentSyncStage = "Sync blocked";
-                this.notifySyncStatusListeners();
-                updateSplashScreenSync(100, "Sync blocked");
+                updateSplashScreenSync(100, incomplete);
                 return;
             }
 
