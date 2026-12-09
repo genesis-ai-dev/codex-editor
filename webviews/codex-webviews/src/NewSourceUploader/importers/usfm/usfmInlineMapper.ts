@@ -345,8 +345,10 @@ function footnoteHtmlToUsfm(footnoteHtml: string): string {
 /**
  * Pre-process footnote <sup> elements by scanning the string character-by-character.
  * This avoids regex issues with > characters inside data-footnote attribute values.
+ * Exported so the plain USFM export (src/exportHandler/usfmBodyBuilder.ts) writes the
+ * same \f ... \f* markers as the round-trip export.
  */
-function processFootnoteSupElements(html: string): string {
+export function processFootnoteSupElements(html: string): string {
     const SUP_OPEN = '<sup ';
     const SUP_CLOSE = '</sup>';
     let result = '';
