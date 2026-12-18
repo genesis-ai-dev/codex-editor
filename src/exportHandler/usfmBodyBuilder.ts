@@ -1,5 +1,6 @@
 import { CodexCellTypes } from "../../types/enums";
 import { isContentCellType, getVerseMarkerForCell } from "./exportHandlerUtils";
+import { processFootnoteSupElements } from "../../webviews/codex-webviews/src/NewSourceUploader/importers/usfm/usfmInlineMapper";
 
 /** Verse ref regex: "1TH 1:1", "GEN 1:1", etc. */
 const VERSE_REF_REGEX = /\b[A-Z0-9]{2,4}\s+\d+:\d+\b/;
@@ -62,7 +63,9 @@ function getChapterFromVerseRef(verseRef: string): number | null {
 export function convertHtmlToUsfm(html: string): string {
     if (!html) return "";
 
-    let content = html;
+    // Footnote markers (<sup class="footnote-marker" data-footnote="...">N</sup>) become
+    // \f + ... \f* first; the generic tag cleanup below would keep only the number.
+    let content = processFootnoteSupElements(html);
 
     content = content.replace(/<h1>(.*?)<\/h1>/gi, "\\s1 $1");
     content = content.replace(/<h2>(.*?)<\/h2>/gi, "\\s1 $1");
